@@ -164,6 +164,9 @@ public class Win32Tray : IDisposable
 	[DllImport("user32.dll", SetLastError = true)]
 	private static extern IntPtr CopyIcon(IntPtr hIcon);
 
+	[DllImport("user32.dll", SetLastError = true)]
+	private static extern bool EndMenu();
+
 	public Win32Tray()
 	{
 		try { SetPreferredAppMode(PreferredAppMode.AllowDark); } catch { }
@@ -212,23 +215,31 @@ public class Win32Tray : IDisposable
 			_disposed = true;
 			if (_visible)
 			{
-				Shell_NotifyIconW(NIM_DELETE, ref _nid);
+				try { Shell_NotifyIconW(NIM_DELETE, ref _nid); } catch { }
 				_visible = false;
 			}
 
 			DestroyCurrentIcon();
 
-			if (_hPopupMenu != IntPtr.Zero)
+			if (disposing)
 			{
-				DestroyMenu(_hPopupMenu);
-				_hPopupMenu = IntPtr.Zero;
-			}
+				if (_isMenuShowing)
+				{
+					try { EndMenu(); } catch { }
+				}
 
-			if (_hwndSource != null)
-			{
-				_hwndSource.RemoveHook(WndProc);
-				_hwndSource.Dispose();
-				_hwndSource = null;
+				if (_hPopupMenu != IntPtr.Zero)
+				{
+					DestroyMenu(_hPopupMenu);
+					_hPopupMenu = IntPtr.Zero;
+				}
+
+				if (_hwndSource != null)
+				{
+					_hwndSource.RemoveHook(WndProc);
+					_hwndSource.Dispose();
+					_hwndSource = null;
+				}
 			}
 
 			_tagToId.Clear();
@@ -285,6 +296,12 @@ public class Win32Tray : IDisposable
 	public void ClearMenuItems()
 	{
 		if (_disposed) return;
+
+		if (_isMenuShowing)
+		{
+			EndMenu();
+			_useLastPos = true;
+		}
 
 		_tagToId.Clear();
 		_idToTag.Clear();
@@ -410,7 +427,7 @@ public class Win32Tray : IDisposable
 
 	private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
 	{
-		if (msg == (int)_taskbarRestartMsg)
+		if (_taskbarRestartMsg != 0 && msg == (int)_taskbarRestartMsg)
 		{
 			if (_visible)
 			{
@@ -424,7 +441,7 @@ public class Win32Tray : IDisposable
 		switch ((uint)msg)
 		{
 			case WM_TRAYICON:
-				switch ((uint)lParam.ToInt64())
+				switch ((uint)(lParam.ToInt64() & 0xFFFF))
 				{
 					case WM_LBUTTONUP:
 					case WM_LBUTTONDBLCLK:

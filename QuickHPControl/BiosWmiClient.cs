@@ -93,7 +93,9 @@ public class BiosWmiClient : IDisposable
     public bool IsConnected => Volatile.Read(ref _connectedState) != 0;
 
     /// <summary>上次操作的错误信息（成功时为 null）。</summary>
-    public string GetLastError() => _lastError;
+    public string GetLastError() => Volatile.Read(ref _lastError);
+
+    private void SetLastError(string err) => Volatile.Write(ref _lastError, err);
 
     private void Log(string msg) => LogCallback?.Invoke(msg);
 
@@ -122,11 +124,18 @@ public class BiosWmiClient : IDisposable
                 ManagementObject target = null;
                 var enumOpts = new EnumerationOptions { Timeout = WMI_TIMEOUT, ReturnImmediately = false };
                 using (var mc = new ManagementClass(scope, new ManagementPath(BIOS_CLASS), null))
+                using (ManagementObjectCollection instances = mc.GetInstances(enumOpts))
                 {
-                    foreach (ManagementObject o in mc.GetInstances(enumOpts))
+                    foreach (ManagementObject o in instances)
                     {
-                        target = o;
-                        break;
+                        if (target == null)
+                        {
+                            target = o;
+                        }
+                        else
+                        {
+                            o.Dispose();
+                        }
                     }
                 }
 
@@ -645,7 +654,14 @@ public class BiosWmiClient : IDisposable
             {
                 return true;
             }
-            Thread.Sleep(READ_RETRY_DELAY_MS);
+            if (Volatile.Read(ref _connectedState) == 0)
+            {
+                return false;
+            }
+            if (attempt + 1 < READ_RETRY)
+            {
+                Thread.Sleep(READ_RETRY_DELAY_MS);
+            }
         }
         return false;
     }
@@ -730,11 +746,8 @@ public class BiosWmiClient : IDisposable
 
         try
         {
-            ManagementBaseObject inData;
-            using (var dc = new ManagementClass(_scope, new ManagementPath(DATA_IN_CLASS), null))
-            {
-                inData = dc.CreateInstance();
-            }
+            using var dc = new ManagementClass(_scope, new ManagementPath(DATA_IN_CLASS), null);
+            using ManagementBaseObject inData = dc.CreateInstance();
 
             inData["Command"] = command;
             inData["CommandType"] = commandType;
@@ -742,7 +755,7 @@ public class BiosWmiClient : IDisposable
             if (data != null) inData["hpqBData"] = data;
             if (sign != null) inData["Sign"] = sign;
 
-            ManagementBaseObject inParams = _target.GetMethodParameters(method);
+            using ManagementBaseObject inParams = _target.GetMethodParameters(method);
             inParams["InData"] = inData;
 
             // 关键：不能传 null。某些 ACPI/WMI 调用在固件忙或唤醒后会一直等，
@@ -753,8 +766,14 @@ public class BiosWmiClient : IDisposable
                 Timeout = WMI_TIMEOUT,
                 Context = null
             };
-            ManagementBaseObject outParams = _target.InvokeMethod(method, inParams, invokeOpts);
-            var mo = outParams["OutData"] as ManagementBaseObject;
+            using ManagementBaseObject outParams = _target.InvokeMethod(method, inParams, invokeOpts);
+            if (outParams == null)
+            {
+                err = "OutParams 为空";
+                return false;
+            }
+
+            using var mo = outParams["OutData"] as ManagementBaseObject;
             if (mo == null)
             {
                 err = "OutData 为空";
@@ -764,6 +783,32 @@ public class BiosWmiClient : IDisposable
             rc = Convert.ToInt32(mo["rwReturnCode"]);
             outData = mo["Data"] as byte[];
             return true;
+        }
+        catch (System.Runtime.InteropServices.COMException ex)
+        {
+            // 睡眠/唤醒后 WMI COM 通道断开（如 0x800706BA / 0x80010108），标记为已断开以触发重连
+            Volatile.Write(ref _connectedState, 0);
+            err = "COMException(0x" + ex.ErrorCode.ToString("X8") + "): " + ex.Message.Trim();
+            return false;
+        }
+        catch (ObjectDisposedException ex)
+        {
+            Volatile.Write(ref _connectedState, 0);
+            err = "ObjectDisposedException: " + ex.Message.Trim();
+            return false;
+        }
+        catch (ManagementException ex)
+        {
+            if (ex.ErrorCode == ManagementStatus.InvalidObject ||
+                ex.ErrorCode == ManagementStatus.NotFound ||
+                ex.ErrorCode == ManagementStatus.CallCanceled ||
+                ex.ErrorCode == ManagementStatus.ShuttingDown ||
+                ex.ErrorCode == ManagementStatus.InvalidClass)
+            {
+                Volatile.Write(ref _connectedState, 0);
+            }
+            err = "ManagementException(" + ex.ErrorCode + "): " + ex.Message.Trim();
+            return false;
         }
         catch (Exception ex)
         {

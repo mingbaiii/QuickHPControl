@@ -4,7 +4,7 @@
 ; ================================================================
 
 #define AppName       "QuickHPControl"
-#define AppVersion    "2.0"
+#define AppVersion    "3.0"
 #define AppPublisher  "mingbai"
 #define AppExeName    "QuickHPControl.exe"
 #define Net481Rel     "533320"   ; .NET 4.8.1 最低 Release 号
